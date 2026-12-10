@@ -17,6 +17,8 @@ import { createMotionConfig, getQualityTier } from '../../src/core/quality.js';
 import {
   calculateBlackHoleEntry,
   calculateBlackHoleLayout,
+  createBlackHolePass,
+  disposeBlackHolePass,
 } from '../../src/renderers/black-hole.js';
 import {
   STAR_MAX,
@@ -201,6 +203,22 @@ test('black-hole entry reveals core, lens, rim, and disk in deliberate stages', 
     }
     previous = current;
   }
+});
+
+test('the black-hole shader stays clear of GPU-dependent operations', () => {
+  const pass = createBlackHolePass(false);
+  // Comments may name these; only the code counts.
+  const code = pass.material.fragmentShader.replace(/\/\/.*$/gm, '');
+  disposeBlackHolePass(pass);
+
+  // Screen-space derivatives are shared by 2x2 pixel blocks and are undefined
+  // beside a branch. On real GPUs they drew a dashed line along the seam of
+  // the accretion disk, which software rendering in CI cannot reproduce.
+  assert.doesNotMatch(code, /\b(fwidth|dFdx|dFdy)\b/);
+  // pow() of a possibly negative base is undefined as well.
+  assert.doesNotMatch(code, /pow\(\s*q\./);
+  // The source must stay ASCII: some drivers reject anything else.
+  assert.doesNotMatch(pass.material.fragmentShader, /[^\x00-\x7F]/);
 });
 
 test('star-count logic keeps 10k controls and the intentional 2.4m ceiling', () => {
