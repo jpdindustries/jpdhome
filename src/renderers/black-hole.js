@@ -267,6 +267,14 @@ function createCompositeMaterial(sceneTexture, reducedMotion) {
           * sceneEdgeMask(uv);
       }
 
+      // Where the sky seen at "radius" from the hole really lies. A point-mass
+      // lens shifts it inward by E^2 / r; the shift fades toward the rim of
+      // the lens, so the sky beyond it is left untouched.
+      float lensSource(float radius, float einstein, float core, float lensRadius) {
+        float falloff = 1.0 - smoothstep(lensRadius * 0.5, lensRadius, radius);
+        return radius - einstein * einstein / max(radius, core * 0.25) * falloff;
+      }
+
       void main() {
         float minDimension = max(1.0, min(uResolution.x, uResolution.y));
         float pixel = 1.0 / minDimension;
@@ -295,21 +303,28 @@ function createCompositeMaterial(sceneTexture, reducedMotion) {
         float flowTime = uTime * motionScale;
         float falloff = 1.0 - smoothstep(lensRadius * 0.5, lensRadius, radius);
 
-        // Point-mass lens: a pixel at radius r shows the sky from r - E^2/r.
-        // Inside the Einstein radius that is the mirrored secondary image.
+        // Inside the Einstein radius the lensed sky is the mirrored secondary
+        // image. The lens squeezes the sky radially, so one pixel spans
+        // several texels there; a single tap would skip texels and break the
+        // stretched stars into dashes. Three taps cover the extra span, and
+        // fall together where the sky is not squeezed.
         float einstein = core * EINSTEIN_RADIUS * sqrt(uLensReveal);
-        float bend = einstein * einstein / max(radius, core * 0.25) * falloff;
-        vec4 sky = sampleScene(centerUv + radial * (radius - bend) * toUv);
-        // A hint of dispersion where the bending is strongest.
-        float fringe = 0.005;
-        if (bend * fringe > pixel * 0.25) {
-          sky.r = sampleScene(
-            centerUv + radial * (radius - bend * (1.0 - fringe)) * toUv
-          ).r;
-          sky.b = sampleScene(
-            centerUv + radial * (radius - bend * (1.0 + fringe)) * toUv
-          ).b;
-        }
+        float source = lensSource(radius, einstein, core, lensRadius);
+        float squeeze = (
+          lensSource(radius + pixel, einstein, core, lensRadius)
+          - lensSource(radius - pixel, einstein, core, lensRadius)
+        ) / (2.0 * pixel);
+        float spread = clamp(squeeze - 1.0, 0.0, 3.0) * pixel * 0.5;
+        vec4 sky = (
+          sampleScene(centerUv + radial * toUv * (source - spread))
+          + sampleScene(centerUv + radial * toUv * source)
+          + sampleScene(centerUv + radial * toUv * (source + spread))
+        ) / 3.0;
+        // Near the Einstein radius every star is smeared into a long arc. Its
+        // light is shared out along that arc, so arcs fade as they lengthen
+        // instead of ringing the hole with bright scratches.
+        float stretch = radius / max(abs(source), pixel);
+        sky *= pow(max(stretch, 1.0), -0.75);
         // Inside the Einstein radius the sky is mirrored and squeezed; those
         // secondary images are faint in nature and would only sparkle here.
         sky *= mix(
