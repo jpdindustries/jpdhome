@@ -10,10 +10,10 @@ A space-themed, WebGL-first landing page with a Canvas fallback and no runtime C
 ## Display modes
 
 - **Auto** (no `v` query): attempts WebGL2 on every device and falls back to Base only after a hard failure.
-- **WebGL** (`?v=webgl`): interactive Three.js starfield, star-count controls, and the logo black-hole easter egg.
-- **Base** (`?v=base`): Canvas 2D starfield.
-- **Retro** (`?v=retro`): pixel-quantized Canvas presentation.
-- **RGB** (`?v=rgb`): RGB Canvas presentation with direction-aware rainbow trails.
+- **WebGL** (`?v=webgl`): interactive Three.js starfield, star-count controls, and the logo black-hole easter egg. The sky keeps flying while the black hole is open and is lensed around its shadow.
+- **Base** (`?v=base`): Canvas 2D starfield that drifts slowly, with soft halos on its brightest stars.
+- **Retro** (`?v=retro`): low-resolution Canvas sky with an ordered-dither nebula, parallax scrolling, and scanlines.
+- **RGB** (`?v=rgb`): RGB Canvas presentation with a neon grid floor and direction-aware rainbow trails.
 
 Invalid `v` values normalize to Auto. Reduced-motion users receive an ambient scene without parallax, forward flight, flybys, or celestial events.
 

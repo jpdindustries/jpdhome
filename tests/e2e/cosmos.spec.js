@@ -135,7 +135,6 @@ test('the black-hole shaders render and resize on a compact touch viewport', asy
   ))).toBeGreaterThan(800);
   const diagnostics = await page.evaluate(() => window.__JPD_DIAGNOSTICS__.getRendererDiagnostics());
   expect(diagnostics.blackHoleSceneTargetSize).toEqual(diagnostics.drawingBufferSize);
-  expect(diagnostics.blackHoleDistortionTargetSize).toEqual(diagnostics.drawingBufferSize);
   expect(diagnostics.blackHoleCenter.x).toBe(diagnostics.drawingBufferSize.width / 2);
   expect(diagnostics.blackHoleCenter.y).toBe(diagnostics.drawingBufferSize.height / 2);
   await expect(page.locator('html')).toHaveAttribute('data-renderer', 'webgl');

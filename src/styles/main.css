@@ -375,7 +375,6 @@ button {
 }
 
 [data-renderer="retro"] #scene,
-[data-renderer="retro"] #logo,
 [data-renderer="retro"] .flight-object {
   image-rendering: pixelated;
 }
@@ -413,12 +412,13 @@ button {
   animation: rgb-scan-drift 7s linear infinite;
 }
 
+/* Colored shadows only: split to either side like a misaligned RGB signal,
+   leaving the logo's own pixels untouched. */
 [data-renderer="rgb"] #logo {
-  image-rendering: pixelated;
   filter:
-    drop-shadow(0 0 8px rgb(255 23 79 / 95%))
-    drop-shadow(0 0 18px rgb(0 255 240 / 65%))
-    drop-shadow(0 0 28px rgb(255 44 236 / 55%));
+    drop-shadow(-2px 0 0 rgb(0 235 255 / 55%))
+    drop-shadow(2px 0 0 rgb(255 44 236 / 55%))
+    drop-shadow(0 0 16px rgb(255 23 79 / 45%));
 }
 
 [data-renderer="rgb"][data-scene-status="ready"] #logo {
@@ -458,33 +458,26 @@ button {
 }
 
 @keyframes rgb-logo-pulse {
-  0% {
+  0%, 100% {
     transform: translateZ(0) scale(1);
     filter:
-      drop-shadow(0 0 8px rgb(255 23 79 / 95%))
-      drop-shadow(0 0 18px rgb(0 255 240 / 65%))
-      drop-shadow(0 0 28px rgb(255 44 236 / 55%));
+      drop-shadow(-2px 0 0 rgb(0 235 255 / 55%))
+      drop-shadow(2px 0 0 rgb(255 44 236 / 55%))
+      drop-shadow(0 0 16px rgb(255 23 79 / 45%));
   }
   33% {
     transform: translateZ(0) scale(1.014);
     filter:
-      drop-shadow(0 0 10px rgb(0 255 240 / 95%))
-      drop-shadow(0 0 22px rgb(255 245 0 / 62%))
-      drop-shadow(0 0 32px rgb(255 44 236 / 52%));
+      drop-shadow(-3px 0 0 rgb(40 255 84 / 50%))
+      drop-shadow(3px 0 0 rgb(255 245 0 / 46%))
+      drop-shadow(0 0 20px rgb(0 235 255 / 45%));
   }
   66% {
     transform: translateZ(0) scale(0.998);
     filter:
-      drop-shadow(0 0 12px rgb(255 44 236 / 90%))
-      drop-shadow(0 0 24px rgb(40 255 84 / 54%))
-      drop-shadow(0 0 34px rgb(84 82 255 / 48%));
-  }
-  100% {
-    transform: translateZ(0) scale(1);
-    filter:
-      drop-shadow(0 0 8px rgb(255 23 79 / 95%))
-      drop-shadow(0 0 18px rgb(0 255 240 / 65%))
-      drop-shadow(0 0 28px rgb(255 44 236 / 55%));
+      drop-shadow(-1.5px 0 0 rgb(255 44 236 / 55%))
+      drop-shadow(1.5px 0 0 rgb(84 82 255 / 60%))
+      drop-shadow(0 0 18px rgb(255 44 236 / 42%));
   }
 }
 

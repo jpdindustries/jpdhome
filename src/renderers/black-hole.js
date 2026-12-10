@@ -2,7 +2,8 @@ import * as THREE from 'three';
 
 const BASE_TARGET_RADIUS = 0.32;
 const CORE_TO_TARGET_LIMIT = 0.82;
-const LENS_RADIUS_MULTIPLIER = 1.58;
+const LENS_RADIUS_MULTIPLIER = 2.3;
+const DISK_OUTER_LIMITS = Object.freeze([2, 2.6]);
 
 function smootherStep(value) {
   const clamped = Math.min(1, Math.max(0, value));
@@ -77,85 +78,14 @@ function fullScreenVertexShader() {
   `;
 }
 
-function createDistortionMaterial() {
-  return new THREE.ShaderMaterial({
-    uniforms: {
-      uProgress: { value: 0 },
-      uResolution: { value: new THREE.Vector2(1, 1) },
-      uCenter: { value: new THREE.Vector2(0.5, 0.5) },
-      uTargetRadius: { value: BASE_TARGET_RADIUS },
-      uCoreRadius: { value: 0.24 },
-      uStartCoreRadius: { value: 0.2 },
-      uRadiusReveal: { value: 0 },
-    },
-    vertexShader: fullScreenVertexShader(),
-    fragmentShader: `
-      precision highp float;
-      uniform float uProgress;
-      uniform vec2 uResolution;
-      uniform vec2 uCenter;
-      uniform float uTargetRadius;
-      uniform float uCoreRadius;
-      uniform float uStartCoreRadius;
-      uniform float uRadiusReveal;
-      varying vec2 vUv;
-
-      float smoother(float value) {
-        value = clamp(value, 0.0, 1.0);
-        return value * value * value * (value * (value * 6.0 - 15.0) + 10.0);
-      }
-
-      float softBand(float value, float center, float halfWidth, float feather) {
-        return smoothstep(center - halfWidth - feather, center - halfWidth, value)
-          * (1.0 - smoothstep(center + halfWidth, center + halfWidth + feather, value));
-      }
-
-      void main() {
-        float minDimension = max(1.0, min(uResolution.x, uResolution.y));
-        float pixel = 1.0 / minDimension;
-        vec2 centerUv = uCenter / uResolution;
-        vec2 point = (vUv - centerUv) * uResolution / minDimension;
-        float distanceToCenter = length(point);
-        float progress = smoother(uProgress);
-        float coreRadius = max(
-          mix(uStartCoreRadius, uCoreRadius, uRadiusReveal),
-          pixel * 8.0
-        );
-        float activeRadius = mix(coreRadius * 1.1, uTargetRadius, progress);
-        float field = 1.0 - smoothstep(
-          coreRadius * 0.24,
-          activeRadius * 1.42,
-          distanceToCenter
-        );
-        float innerLens = 1.0 - smoothstep(
-          coreRadius * 0.12,
-          coreRadius,
-          distanceToCenter
-        );
-        float photon = softBand(
-          distanceToCenter,
-          coreRadius * 1.018,
-          max(pixel * 1.25, coreRadius * 0.006),
-          max(pixel * 4.5, coreRadius * 0.028)
-        );
-        float strength = clamp(
-          field * (0.8 + progress * 0.2) + photon * 0.2,
-          0.0,
-          1.0
-        );
-        gl_FragColor = vec4(strength, innerLens, photon, 1.0);
-      }
-    `,
-    depthTest: false,
-    depthWrite: false,
-  });
-}
-
-function createCompositeMaterial(sceneTexture, distortionTexture, reducedMotion) {
+// One full-screen pass draws the whole sky while the black hole is active.
+// Outside the lens it copies the scene texel for texel; inside it bends the
+// sky around the shadow and adds the photon ring and the accretion disk.
+function createCompositeMaterial(sceneTexture, reducedMotion) {
+  const revealed = reducedMotion ? 1 : 0;
   const material = new THREE.ShaderMaterial({
     uniforms: {
       tScene: { value: sceneTexture },
-      tDistortion: { value: distortionTexture },
       uTime: { value: 0 },
       uProgress: { value: 0 },
       uResolution: { value: new THREE.Vector2(1, 1) },
@@ -163,20 +93,23 @@ function createCompositeMaterial(sceneTexture, distortionTexture, reducedMotion)
       uTargetRadius: { value: BASE_TARGET_RADIUS },
       uCoreRadius: { value: 0.24 },
       uStartCoreRadius: { value: 0.2 },
+      uDiskOuter: { value: DISK_OUTER_LIMITS[1] },
       uReducedMotion: { value: reducedMotion ? 1 : 0 },
-      uCoreReveal: { value: reducedMotion ? 1 : 0 },
-      uRadiusReveal: { value: reducedMotion ? 1 : 0 },
-      uLensReveal: { value: reducedMotion ? 1 : 0 },
-      uRimReveal: { value: reducedMotion ? 1 : 0 },
-      uDiskReveal: { value: reducedMotion ? 1 : 0 },
-      uDimReveal: { value: reducedMotion ? 1 : 0 },
-      uGatherReveal: { value: reducedMotion ? 1 : 0 },
+      uCoreReveal: { value: revealed },
+      uRadiusReveal: { value: revealed },
+      uLensReveal: { value: revealed },
+      uRimReveal: { value: revealed },
+      uDiskReveal: { value: revealed },
+      uDimReveal: { value: revealed },
+      uGatherReveal: { value: revealed },
+    },
+    defines: {
+      LENS_RADIUS_MULTIPLIER: LENS_RADIUS_MULTIPLIER.toFixed(4),
     },
     vertexShader: fullScreenVertexShader(),
     fragmentShader: `
       precision highp float;
       uniform sampler2D tScene;
-      uniform sampler2D tDistortion;
       uniform float uTime;
       uniform float uProgress;
       uniform vec2 uResolution;
@@ -184,6 +117,7 @@ function createCompositeMaterial(sceneTexture, distortionTexture, reducedMotion)
       uniform float uTargetRadius;
       uniform float uCoreRadius;
       uniform float uStartCoreRadius;
+      uniform float uDiskOuter;
       uniform float uReducedMotion;
       uniform float uCoreReveal;
       uniform float uRadiusReveal;
@@ -194,30 +128,23 @@ function createCompositeMaterial(sceneTexture, distortionTexture, reducedMotion)
       uniform float uGatherReveal;
       varying vec2 vUv;
 
-      float hash(vec2 point) {
-        return fract(sin(dot(point, vec2(127.1, 311.7))) * 43758.5453123);
-      }
+      const float TAU = 6.28318530718;
+      // Radii below are measured in shadow radii.
+      const float EINSTEIN_RADIUS = 1.34;
+      const float DISK_INNER = 1.22;
+      // The disk is seen 5 degrees above its plane: a thin blade of light.
+      const float DISK_SIN = 0.0872;
+      const float DISK_COS = 0.9962;
+      const float DISK_TAN = 0.0875;
+      const float DISK_BEND = 1.02;
+      const float DISK_ROLL = -0.1;
+      const float DISK_SPIN = 0.06;
+      const float FLOW_PERIOD = 18.0;
 
-      float noise(vec2 point) {
-        vec2 cell = floor(point);
-        vec2 local = fract(point);
-        vec2 curve = local * local * (3.0 - 2.0 * local);
-        float a = hash(cell);
-        float b = hash(cell + vec2(1.0, 0.0));
-        float c = hash(cell + vec2(0.0, 1.0));
-        float d = hash(cell + vec2(1.0, 1.0));
-        return mix(mix(a, b, curve.x), mix(c, d, curve.x), curve.y);
-      }
-
-      float fbm(vec2 point) {
-        float value = 0.0;
-        float amplitude = 0.5;
-        for (int octave = 0; octave < 5; octave++) {
-          value += amplitude * noise(point);
-          point *= 2.03;
-          amplitude *= 0.5;
-        }
-        return value;
+      float hash21(vec2 point) {
+        vec3 mixed = fract(vec3(point.xyx) * 0.1031);
+        mixed += dot(mixed, mixed.yzx + 33.33);
+        return fract((mixed.x + mixed.y) * mixed.z);
       }
 
       mat2 rotate2d(float angle) {
@@ -231,9 +158,80 @@ function createCompositeMaterial(sceneTexture, distortionTexture, reducedMotion)
         return value * value * value * (value * (value * 6.0 - 15.0) + 10.0);
       }
 
-      float softBand(float value, float center, float halfWidth, float feather) {
-        return smoothstep(center - halfWidth - feather, center - halfWidth, value)
-          * (1.0 - smoothstep(center + halfWidth, center + halfWidth + feather, value));
+      // Value noise that wraps once around the disk, so streaks have no seam.
+      float orbitNoise(float turns, float lane, float cells, float seed) {
+        float around = fract(turns) * cells;
+        float cell = floor(around);
+        float local = around - cell;
+        local = local * local * (3.0 - 2.0 * local);
+        float laneCell = floor(lane);
+        float laneLocal = lane - laneCell;
+        laneLocal = laneLocal * laneLocal * (3.0 - 2.0 * laneLocal);
+        float next = mod(cell + 1.0, cells);
+        float a = hash21(vec2(cell, laneCell) + seed);
+        float b = hash21(vec2(next, laneCell) + seed);
+        float c = hash21(vec2(cell, laneCell + 1.0) + seed);
+        float d = hash21(vec2(next, laneCell + 1.0) + seed);
+        return mix(mix(a, b, local), mix(c, d, local), laneLocal);
+      }
+
+      // Long azimuthal streaks: few cells around the orbit, many across it.
+      // "footprint" is how much rho one pixel spans; lanes finer than a pixel
+      // fade to their mean instead of shimmering.
+      float diskStreaks(float turns, float rho, float footprint, float seed) {
+        vec3 lanes = vec3(6.0, 15.0, 37.0);
+        vec3 detail = 1.0 - smoothstep(0.4, 1.0, lanes * footprint);
+        return 0.5
+          + (orbitNoise(turns, rho * lanes.x, 5.0, seed) - 0.5) * 0.5 * detail.x
+          + (orbitNoise(turns, rho * lanes.y, 11.0, seed + 19.0) - 0.5) * 0.3 * detail.y
+          + (orbitNoise(turns, rho * lanes.z, 23.0, seed + 47.0) - 0.5) * 0.2 * detail.z;
+      }
+
+      // Light leaving one point of the disk plane. hit.x runs along the
+      // blade, hit.y away from the viewer; both are in shadow radii.
+      vec3 diskLight(vec2 hit, float footprint, float outer, float flowTime) {
+        float rho = length(hit);
+        float span = (rho - DISK_INNER) / max(outer - DISK_INNER, 0.001);
+        float envelope = smoothstep(0.0, 0.07, span)
+          * (1.0 - smoothstep(0.4, 1.0, span));
+        if (envelope < 0.002) return vec3(0.0);
+
+        // Inner orbits run faster. Two crossfading layers restart in turn so
+        // the shear between neighboring orbits never winds up without bound.
+        float turns = atan(hit.y, hit.x) / TAU;
+        float orbitRate = DISK_SPIN * pow(DISK_INNER / rho, 1.5);
+        float cycle = flowTime / FLOW_PERIOD;
+        float streaks = 0.0;
+        float weightEnergy = 0.0;
+        for (int layer = 0; layer < 2; layer++) {
+          float shifted = cycle + 0.5 * float(layer);
+          float phase = fract(shifted);
+          float weight = 1.0 - abs(2.0 * phase - 1.0);
+          float seed = mod(floor(shifted), 61.0) * 7.0 + float(layer) * 3.0;
+          streaks += weight * diskStreaks(
+            turns - orbitRate * (phase - 0.5) * FLOW_PERIOD,
+            rho,
+            footprint,
+            seed
+          );
+          weightEnergy += weight * weight;
+        }
+        streaks = 0.5 + (streaks - 0.5) / sqrt(max(weightEnergy, 0.25));
+        streaks = smoothstep(0.2, 0.84, streaks);
+
+        // Hotter toward the inner edge; the approaching side is beamed
+        // brighter and whiter, the receding side dimmer and redder.
+        float heat = pow(DISK_INNER / rho, 1.45);
+        float approach = -hit.x / max(rho, 0.001);
+        float beam = pow(1.0 + 0.25 * approach, 3.0);
+        float energy = heat * beam * (0.26 + 1.2 * streaks) * envelope;
+        vec3 tint = mix(
+          vec3(0.86, 0.2, 0.05),
+          vec3(1.0, 0.55, 0.2),
+          smoothstep(0.04, 0.5, energy)
+        );
+        tint = mix(tint, vec3(1.0, 0.9, 0.74), smoothstep(0.5, 1.9, energy));
+        return tint * energy;
       }
 
       float sceneEdgeMask(vec2 uv) {
@@ -244,405 +242,150 @@ function createCompositeMaterial(sceneTexture, distortionTexture, reducedMotion)
       }
 
       vec4 sampleScene(vec2 uv) {
-        return texture2D(
-          tScene,
-          clamp(uv, vec2(0.001), vec2(0.999))
-        ) * sceneEdgeMask(uv);
-      }
-
-      vec3 sampleRGBShift(vec2 uv, vec2 offset) {
-        vec2 offset120 = vec2(
-          offset.x * -0.5 - offset.y * 0.8660254,
-          offset.x * 0.8660254 + offset.y * -0.5
-        );
-        vec2 offset240 = vec2(
-          offset.x * -0.5 + offset.y * 0.8660254,
-          offset.x * -0.8660254 + offset.y * -0.5
-        );
-        return vec3(
-          sampleScene(uv + offset120).r,
-          sampleScene(uv + offset240).g,
-          sampleScene(uv + offset).b
-        );
+        return texture2D(tScene, clamp(uv, vec2(0.001), vec2(0.999)))
+          * sceneEdgeMask(uv);
       }
 
       void main() {
         float minDimension = max(1.0, min(uResolution.x, uResolution.y));
         float pixel = 1.0 / minDimension;
         vec2 centerUv = uCenter / uResolution;
-        vec2 centered = (vUv - centerUv) * uResolution / minDimension;
-        float distanceToCenter = length(centered);
-        vec2 radial = distanceToCenter > 0.0001
-          ? centered / distanceToCenter
-          : vec2(1.0, 0.0);
-        vec2 tangent = vec2(-radial.y, radial.x);
+        vec2 toUv = minDimension / uResolution;
+        vec2 point = (vUv - centerUv) / toUv;
+        float radius = length(point);
+        float dim = uDimReveal * 0.16;
         float progress = smoother(uProgress);
-        float motionScale = 1.0 - uReducedMotion;
-        float flowTime = uTime * motionScale;
-        float coreRadius = max(
+        float core = max(
           mix(uStartCoreRadius, uCoreRadius, uRadiusReveal),
           pixel * 8.0
         );
-        float activeRadius = mix(coreRadius * 1.1, uTargetRadius, progress);
-        float edge = max(pixel * 1.7, coreRadius * 0.0075);
+        float lensRadius = mix(core * 1.1, uTargetRadius, progress)
+          * LENS_RADIUS_MULTIPLIER;
 
-        if (distanceToCenter > activeRadius * 1.6 + pixel * 4.0) {
-          gl_FragColor = vec4(vec3(0.0), uDimReveal * 0.2);
+        // The untouched sky: an exact copy, only dimmed a little.
+        if (radius >= lensRadius) {
+          vec4 sky = texture2D(tScene, vUv);
+          gl_FragColor = mix(sky, vec4(0.0, 0.0, 0.0, 1.0), dim);
           return;
         }
 
-        vec4 distortionSample = texture2D(tDistortion, vUv);
-        float distortion = distortionSample.r;
-        float innerLens = distortionSample.g;
-        float photonFromPass = distortionSample.b;
-        float interiorMask = 1.0 - smoothstep(
-          coreRadius * 0.86,
-          coreRadius,
-          distanceToCenter
-        );
-        float broadLens = max(distortion, interiorMask * 0.82) * uLensReveal;
-        float lensNoise = fbm(
-          centered * 6.4 + vec2(flowTime * 0.18, -flowTime * 0.11)
-        );
-        float shimmer = (lensNoise - 0.5) * motionScale;
-        float pulse = sin(distanceToCenter * 42.0 - flowTime * 1.45) * 0.5 + 0.5;
-        float pull = broadLens
-          * activeRadius
-          * (0.4 + innerLens * 0.24 + interiorMask * 0.16)
-          / (0.9 + distanceToCenter / max(activeRadius, 0.02));
-        float movingPull = broadLens
-          * activeRadius
-          * 0.015
-          * (shimmer + pulse * 0.32)
-          * motionScale;
-        float swirl = broadLens * activeRadius * 0.019 * shimmer * motionScale;
-        vec2 warped = centered - radial * (pull + movingPull) + tangent * swirl;
-        vec2 warpedUv = centerUv + warped * minDimension / uResolution;
+        vec2 radial = radius > 0.0001 ? point / radius : vec2(1.0, 0.0);
+        float motionScale = 1.0 - uReducedMotion;
+        float flowTime = uTime * motionScale;
+        float falloff = 1.0 - smoothstep(lensRadius * 0.5, lensRadius, radius);
 
-        float rimNoise = mix(
-          lensNoise,
-          noise(
-            rotate2d(flowTime * 0.035) * centered * 46.0
-              + vec2(flowTime * 0.12, -flowTime * 0.08)
-          ),
-          0.42
-        );
-        float rimOffset = (rimNoise - 0.5) * coreRadius * 0.052;
-        float photonRing = softBand(
-          distanceToCenter,
-          coreRadius * 1.018 + rimOffset,
-          max(pixel * 1.25, coreRadius * 0.006),
-          max(pixel * 4.5, coreRadius * 0.028)
-        ) * mix(0.52, 1.0, smoother(rimNoise));
-        float photonGlow = softBand(
-          distanceToCenter,
-          coreRadius * 1.04 + rimOffset * 0.72,
-          max(pixel * 5.0, coreRadius * 0.04),
-          max(pixel * 12.0, coreRadius * 0.074)
-        ) * mix(0.72, 1.0, rimNoise);
-        float lensHalo = smoothstep(
-          coreRadius * 0.82,
-          coreRadius * 1.04,
-          distanceToCenter
-        ) * (
-          1.0 - smoothstep(
-            activeRadius * 1.04,
-            activeRadius * 1.56,
-            distanceToCenter
-          )
-        ) * mix(0.28, 1.0, progress);
-        float outerGather = softBand(
-          distanceToCenter,
-          activeRadius * 1.04,
-          activeRadius * 0.17,
-          activeRadius * 0.28
-        ) * progress;
-        float chromaAmount = (
-          photonRing * 0.0042 + photonGlow * 0.0014
-        ) * motionScale * uRimReveal;
-        vec2 chromaOffset = radial * chromaAmount * minDimension / uResolution;
-        vec4 sceneMid = sampleScene(warpedUv);
-        vec3 sceneRgb = mix(
-          sceneMid.rgb,
-          sampleRGBShift(warpedUv, chromaOffset),
-          clamp(photonRing * 0.9 + photonGlow * 0.24, 0.0, 1.0)
-        );
-
-        float coreWindow = 1.0 - smoothstep(
-          coreRadius * 0.1,
-          coreRadius,
-          distanceToCenter
-        );
-        vec2 coreWarp = centered * (0.32 + shimmer * 0.012)
-          - radial * activeRadius * (0.18 + broadLens * 0.11);
-        vec3 coreSample = sampleScene(
-          centerUv + coreWarp * minDimension / uResolution
-        ).rgb;
-        coreSample *= 0.08
-          + max(max(coreSample.r, coreSample.g), coreSample.b) * 0.12;
-
-        vec2 diskPoint = rotate2d(-0.09) * centered;
-        vec2 flattenedDisk = vec2(diskPoint.x, diskPoint.y * 3.05);
-        float diskDistance = length(flattenedDisk);
-        float diskInner = coreRadius * 0.76;
-        float diskOuter = max(activeRadius * 1.18, coreRadius * 1.24);
-        float diskRange = max(diskOuter - diskInner, 0.001);
-        float diskNorm = clamp(
-          (diskDistance - diskInner) / diskRange,
-          0.0,
-          1.0
-        );
-        float diskEnvelope = smoothstep(
-          diskInner - coreRadius * 0.16,
-          diskInner + coreRadius * 0.22,
-          diskDistance
-        ) * (
-          1.0 - smoothstep(
-            diskOuter - diskRange * 0.34,
-            diskOuter + diskRange * 0.12,
-            diskDistance
-          )
-        ) * (
-          1.0 - smoothstep(
-            coreRadius * 0.12,
-            coreRadius * 1.24,
-            abs(diskPoint.y)
-          )
-        );
-        vec2 coarseFlow = rotate2d(flowTime * 0.24) * flattenedDisk;
-        vec2 fineFlow = rotate2d(-flowTime * 0.39) * flattenedDisk;
-        float cloudNoise = 0.5;
-        float fineCloud = 0.5;
-        if (diskEnvelope > 0.001) {
-          cloudNoise = fbm(
-            coarseFlow * 7.2 + vec2(flowTime * 0.16, -flowTime * 0.07)
-          );
-          fineCloud = fbm(
-            fineFlow * 17.0 + vec2(-flowTime * 0.2, flowTime * 0.11)
-          );
+        // Point-mass lens: a pixel at radius r shows the sky from r - E²/r.
+        // Inside the Einstein radius that is the mirrored secondary image.
+        float einstein = core * EINSTEIN_RADIUS * sqrt(uLensReveal);
+        float bend = einstein * einstein / max(radius, core * 0.25) * falloff;
+        vec4 sky = sampleScene(centerUv + radial * (radius - bend) * toUv);
+        // A hint of dispersion where the bending is strongest.
+        float fringe = 0.005;
+        if (bend * fringe > pixel * 0.25) {
+          sky.r = sampleScene(
+            centerUv + radial * (radius - bend * (1.0 - fringe)) * toUv
+          ).r;
+          sky.b = sampleScene(
+            centerUv + radial * (radius - bend * (1.0 + fringe)) * toUv
+          ).b;
         }
-        float boundaryDrift = (cloudNoise - 0.5) * diskRange * 0.18
-          + (fineCloud - 0.5) * diskRange * 0.055;
-        float softenedDiskDistance = diskDistance + boundaryDrift;
-        float verticalDrift = (cloudNoise - 0.5) * coreRadius * 0.24
-          + (fineCloud - 0.5) * coreRadius * 0.06;
-        float verticalWindow = 1.0 - smoothstep(
-          coreRadius * 0.12,
-          coreRadius * 1.12,
-          abs(diskPoint.y) + verticalDrift
-        );
-        float diskWindow = smoothstep(
-          diskInner - coreRadius * 0.12,
-          coreRadius * 1.06,
-          softenedDiskDistance
-        ) * (
-          1.0 - smoothstep(
-            diskOuter - diskRange * 0.28,
-            diskOuter + diskRange * 0.08,
-            softenedDiskDistance
-          )
-        ) * verticalWindow * mix(0.36, 1.0, progress);
-        float orbitAngle = atan(flattenedDisk.y, flattenedDisk.x);
-        float streams = 0.5 + 0.5 * sin(
-          orbitAngle * 10.0
-            - flowTime * 2.15
-            + diskDistance * 38.0
-            + (cloudNoise - 0.5) * 3.0
-        );
-        float orbitPulse = pow(
-          0.5 + 0.5 * sin(
-            orbitAngle * 6.0
-              - flowTime * 3.4
-              + diskDistance * 52.0
-              + fineCloud * 2.0
-          ),
-          1.65
-        );
-        float orbitArc = pow(
-          0.5 + 0.5 * cos(
-            orbitAngle * 2.0
-              - flowTime * 1.4
-              - diskNorm * 2.4
-          ),
-          2.1
-        );
-        float frontFeather = smoothstep(
-          -coreRadius * 0.2,
-          coreRadius * 0.34,
-          diskPoint.y
-        );
-        float doppler = smoothstep(
-          -0.9,
-          0.9,
-          diskPoint.x / max(distanceToCenter, 0.001)
-        );
-        float radialEnergy = mix(
-          0.48,
+        // Inside the Einstein radius the sky is mirrored and squeezed; those
+        // secondary images are faint in nature and would only sparkle here.
+        sky *= mix(
           1.0,
-          smoother(1.0 - abs(diskNorm * 2.0 - 1.0))
+          0.12 + 0.88 * smoothstep(core, einstein * 1.04, radius),
+          uLensReveal
         );
-        float cloud = diskWindow
-          * radialEnergy
-          * (
-            0.1
-              + cloudNoise * 0.34
-              + fineCloud * 0.12
-              + streams * 0.18
-              + orbitPulse * 0.26
-              + orbitArc * 0.16
-          )
-          * mix(0.64, 1.0, frontFeather)
-          * (0.86 + doppler * 0.04);
-        float flowHighlight = diskWindow
-          * radialEnergy
-          * (orbitPulse * 0.58 + orbitArc * 0.3)
-          * (0.24 + fineCloud * 0.54);
-        // Stable orbital lanes give the dust a direction and a short wake,
-        // without reseeding bright pixels on every frame.
-        float dustLane = floor(diskNorm * 24.0);
-        float dustSeed = hash(vec2(dustLane, 17.0));
-        float dustPhase = fract(
-          orbitAngle / 6.2831853 + dustSeed
-            - flowTime * (0.045 + dustSeed * 0.055)
-        );
-        float dustTail = exp(-dustPhase * 75.0) * smoothstep(0.0, 0.012, dustPhase);
-        float specks = dustTail
-          * pow(max(0.0, sin(fract(diskNorm * 24.0) * 3.14159265)), 12.0)
-          * step(0.28, dustSeed)
-          * smoothstep(0.1, 0.28, diskNorm)
-          * (1.0 - smoothstep(0.76, 1.0, diskNorm))
-          * diskWindow
-          * motionScale;
 
-        sceneRgb *= 1.0 - broadLens * 0.05;
-        sceneRgb *= 1.0 - interiorMask * 0.985;
-        float frontLayer = smoothstep(
-          coreRadius * 0.04,
-          coreRadius * 0.48,
-          diskPoint.y
-        );
-        float foregroundSkim = frontLayer
-          * smoothstep(
-            coreRadius * 0.72,
-            coreRadius * 0.98,
-            distanceToCenter
-          )
-          * 0.22;
-        float diskVisibility = max(1.0 - interiorMask, foregroundSkim);
-        cloud *= diskVisibility;
-        flowHighlight *= diskVisibility;
-        specks *= diskVisibility;
+        vec4 result = mix(sky, vec4(0.0, 0.0, 0.0, 1.0), dim);
+        // Darken the backdrop around the hole without dimming the lensed stars.
+        float veil = (1.0 - smoothstep(core * 0.9, lensRadius * 0.86, radius))
+          * 0.46 * uLensReveal;
+        result.a += (1.0 - result.a) * veil;
 
-        // The far side of the disk appears above the shadow through lensing;
-        // a fainter returning image curls underneath it. Both grow with the disk.
-        vec2 lensedPoint = vec2(diskPoint.x * 0.9, diskPoint.y * 0.79);
-        float lensedRadius = length(lensedPoint);
-        float lensedAngle = atan(lensedPoint.y, lensedPoint.x);
-        float arcFlow = 0.68 + 0.18 * sin(lensedAngle * 4.0 - flowTime * 0.65)
-          + 0.14 * sin(lensedAngle * 9.0 + flowTime * 0.38 + lensNoise * 3.0);
-        float backArc = softBand(
-          lensedRadius,
-          coreRadius * (1.11 + (lensNoise - 0.5) * 0.025),
-          coreRadius * 0.012,
-          coreRadius * 0.085
-        ) * smoothstep(-0.04, 0.4, diskPoint.y / coreRadius);
-        float returnArc = softBand(
-          length(vec2(diskPoint.x * 0.94, diskPoint.y * 0.91)),
-          coreRadius * 1.1,
-          coreRadius * 0.004,
-          coreRadius * 0.026
-        ) * (1.0 - smoothstep(-0.3, 0.02, diskPoint.y / coreRadius));
-        float lensedLight = (backArc * 0.4 + returnArc * 0.13)
-          * arcFlow * uDiskReveal * (1.0 - interiorMask);
+        float edge = max(pixel * 1.4, core * 0.005);
+        float shadow = (1.0 - smoothstep(core - edge, core + edge, radius))
+          * uCoreReveal;
+        result = mix(result, vec4(0.0, 0.0, 0.0, 1.0), shadow);
 
-        vec3 diskColor = mix(
-          vec3(1.0, 0.32, 0.075),
-          vec3(1.0, 0.62, 0.22),
-          doppler
-        ) * mix(1.08, 0.86, doppler);
-        float rimAngle = atan(centered.y, centered.x);
-        float rimFlow = 0.94 + motionScale * (
-          0.04 * sin(rimAngle * 5.0 - flowTime * 0.9)
-            + 0.02 * sin(rimAngle * 11.0 + flowTime * 1.4)
+        // Accretion disk, in a frame rolled slightly off the horizon.
+        vec2 q = rotate2d(DISK_ROLL) * point / core;
+        float impact = max(length(q), 0.2);
+        float outer = mix(
+          DISK_INNER + 0.3,
+          uDiskOuter,
+          0.25 + 0.75 * uGatherReveal
         );
-        vec3 color = sceneRgb;
-        color = mix(color, coreSample, coreWindow * 0.18);
-        color *= 1.0 - coreWindow * 0.82 * uCoreReveal;
-        color += cloud * diskColor * 0.58 * uDiskReveal;
-        color += flowHighlight
-          * vec3(1.0, 0.76, 0.34)
-          * 0.34
-          * uDiskReveal;
-        color += specks * vec3(1.0, 0.68, 0.3) * 0.55 * uDiskReveal;
-        color += lensedLight * vec3(1.0, 0.58, 0.24);
-        color += vec3(1.0, 0.88, 0.58)
-          * max(photonRing, photonFromPass * 0.35)
-          * 1.04
-          * rimFlow
-          * uRimReveal;
-        color += vec3(1.0, 0.7, 0.36)
-          * photonGlow
-          * 0.42
-          * uRimReveal;
-        color += vec3(0.42, 0.2, 0.62)
-          * lensHalo
-          * 0.08
-          * uLensReveal;
-        color += vec3(0.72, 0.4, 0.2)
-          * outerGather
-          * 0.035
+        // Near half of the disk, seen directly along a straight ray.
+        vec2 nearHit = vec2(q.x, q.y / DISK_SIN);
+        // Far half. The ray bends toward the hole as it passes, lifting the
+        // far side into an arc over the shadow and a mirrored arc below it.
+        float kappa = DISK_BEND / (impact * impact * impact * impact);
+        float slope = DISK_TAN + kappa * q.y;
+        float depth = q.y / (abs(slope) > 0.0001 ? slope : 0.0001);
+        vec2 farHit = vec2(q.x * (1.0 - kappa * depth), depth / DISK_COS);
+        // Screen-space derivatives must be taken outside the branches below.
+        float nearFootprint = fwidth(length(nearHit));
+        float farFootprint = fwidth(length(farHit));
+        vec3 disk = vec3(0.0);
+        if (uDiskReveal > 0.0 && impact < outer + 0.2) {
+          // The near half would cross the shadow; fade it there so the logo
+          // keeps a clean, dark stage.
+          if (q.y < 0.0) {
+            disk += diskLight(nearHit, nearFootprint, outer, flowTime)
+              * smoothstep(0.76, 1.0, impact);
+          }
+          float escaped = smoothstep(1.0, 1.03, impact);
+          if (escaped > 0.0 && depth >= 0.0) {
+            disk += diskLight(farHit, farFootprint, outer, flowTime)
+              * escaped * (q.y < 0.0 ? 0.82 : 1.0);
+          }
+        }
+        disk *= uDiskReveal;
+
+        // Photon ring: a razor-thin line on the shadow's edge plus its bloom.
+        float around = atan(q.y, q.x) / TAU;
+        float approach = -q.x / impact;
+        float ringBeam = 0.78 + 0.3 * approach;
+        float shimmer = 0.86 + 0.28 * motionScale * (
+          orbitNoise(around - flowTime * 0.021, 0.5, 7.0, 3.0) - 0.5
+        ) + 0.16 * motionScale * (
+          orbitNoise(around + flowTime * 0.034, 0.5, 17.0, 9.0) - 0.5
+        );
+        float ringWidth = max(pixel * 1.15, core * 0.0065);
+        float ringOffset = (radius - core - edge) / ringWidth;
+        float ringLine = exp(-ringOffset * ringOffset);
+        float bloomOut = exp(-max(radius - core, 0.0) / (core * 0.075));
+        float bloomWide = exp(-max(radius - core, 0.0) / (core * 0.34));
+        float bloomIn = exp(-max(core - radius, 0.0) / (core * 0.028));
+        float outsideShadow = smoothstep(core - edge, core + edge, radius);
+        vec3 ring = vec3(1.0, 0.9, 0.7) * ringLine * 1.5
+          + vec3(1.0, 0.62, 0.26) * bloomOut * outsideShadow * 0.42
+          + vec3(1.0, 0.5, 0.2) * bloomIn * (1.0 - outsideShadow) * 0.2;
+        ring *= ringBeam * shimmer * uRimReveal;
+
+        // Soft glow that stands in for bloom around the blade and the hole.
+        float bladeGlow = exp(-pow(q.y / 0.2, 2.0))
+          * smoothstep(0.9, 1.25, abs(q.x))
+          * (1.0 - smoothstep(outer * 0.42, outer * 1.02, abs(q.x)));
+        vec3 haze = vec3(1.0, 0.5, 0.18) * bladeGlow * 0.16
+          * (0.75 + 0.45 * approach) * uDiskReveal
+          + vec3(0.95, 0.42, 0.16) * bloomWide * outsideShadow * 0.11
           * uGatherReveal;
 
-        float apertureShadow = softBand(
-          distanceToCenter,
-          coreRadius * 0.93,
-          max(pixel * 2.0, coreRadius * 0.065),
-          max(edge * 5.0, coreRadius * 0.04)
-        );
-        color *= 1.0 - apertureShadow * 0.3;
+        // The dense parts of the disk hide the stars behind them.
+        disk *= falloff;
+        float cover = clamp(max(disk.r, max(disk.g, disk.b)) * 1.6, 0.0, 0.92);
+        result.rgb *= 1.0 - cover;
 
-        float lensMask = (
-          1.0 - smoothstep(
-            activeRadius * 1.02,
-            activeRadius * 1.58,
-            distanceToCenter
-          )
-        ) * uLensReveal;
-        float lightMask = clamp(
-          max(photonRing, photonFromPass * 0.35) * uRimReveal
-            + photonGlow * 0.42 * uRimReveal
-            + cloud * 0.82 * uDiskReveal
-            + specks * 0.8 * uDiskReveal
-            + lensedLight * 0.6
-            + lensHalo * 0.38 * uLensReveal
-            + outerGather * 0.12 * uGatherReveal,
-          0.0,
-          1.0
-        );
-        float coreMask = coreWindow * uCoreReveal;
-        float effectAlpha = clamp(
-          max(lensMask * 0.6, coreMask * 0.995)
-            + lightMask * 0.38
-            + broadLens * 0.18 * uLensReveal,
-          0.0,
-          0.995
-        );
-        float dimAlpha = uDimReveal * 0.2;
-        float outputAlpha = clamp(
-          dimAlpha + effectAlpha * (1.0 - dimAlpha),
-          0.0,
-          0.995
-        );
-        vec3 outputColor = mix(
-          vec3(0.0),
-          clamp(color, 0.0, 1.32),
-          effectAlpha / max(outputAlpha, 0.001)
-        );
-        gl_FragColor = vec4(outputColor, outputAlpha);
+        // Filmic shoulder keeps the hot inner edge from clipping flat.
+        vec3 light = disk + (ring + haze) * falloff;
+        light = 1.0 - exp(-light * 1.35);
+        result.rgb += light;
+        gl_FragColor = clamp(result, 0.0, 1.0);
       }
     `,
-    transparent: true,
-    blending: THREE.NormalBlending,
+    blending: THREE.NoBlending,
     depthTest: false,
     depthWrite: false,
   });
@@ -650,39 +393,24 @@ function createCompositeMaterial(sceneTexture, distortionTexture, reducedMotion)
   return material;
 }
 
-export function createBlackHolePass(reducedMotion) {
+export function createBlackHolePass(reducedMotion, { samples = 0 } = {}) {
+  // Stars and clouds are authored in display space, so the scene is stored as
+  // plain 8-bit premultiplied color: exactly what the canvas would receive.
+  // Nothing in the sky writes depth, so the copy needs no depth buffer.
   const sceneTarget = new THREE.WebGLRenderTarget(1, 1, {
-    depthBuffer: true,
-    stencilBuffer: false,
-    minFilter: THREE.LinearFilter,
-    magFilter: THREE.LinearFilter,
-  });
-  sceneTarget.texture.colorSpace = THREE.SRGBColorSpace;
-  sceneTarget.texture.generateMipmaps = false;
-  const distortionTarget = new THREE.WebGLRenderTarget(1, 1, {
     depthBuffer: false,
     stencilBuffer: false,
     minFilter: THREE.LinearFilter,
     magFilter: THREE.LinearFilter,
+    samples,
   });
-  distortionTarget.texture.generateMipmaps = false;
+  sceneTarget.texture.generateMipmaps = false;
 
   const camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
-  const distortionScene = new THREE.Scene();
-  const distortionMaterial = createDistortionMaterial();
-  const distortionMesh = new THREE.Mesh(
-    new THREE.PlaneGeometry(2, 2),
-    distortionMaterial,
-  );
-  distortionScene.add(distortionMesh);
-
   const scene = new THREE.Scene();
-  const material = createCompositeMaterial(
-    sceneTarget.texture,
-    distortionTarget.texture,
-    reducedMotion,
-  );
+  const material = createCompositeMaterial(sceneTarget.texture, reducedMotion);
   const mesh = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), material);
+  mesh.frustumCulled = false;
   scene.add(mesh);
 
   return {
@@ -690,11 +418,7 @@ export function createBlackHolePass(reducedMotion) {
     camera,
     material,
     mesh,
-    distortionScene,
-    distortionMaterial,
-    distortionMesh,
     sceneTarget,
-    distortionTarget,
     reducedMotion: Boolean(reducedMotion),
     entry: calculateBlackHoleEntry(0, reducedMotion),
     active: false,
@@ -713,6 +437,17 @@ export function createBlackHolePass(reducedMotion) {
   };
 }
 
+// Let the blade reach toward the screen edge without leaving a narrow screen.
+function fitDiskToViewport(pass) {
+  const { x: width, y: height } = pass.drawingBufferSize;
+  const halfWidth = width / (2 * Math.max(1, Math.min(width, height)));
+  pass.material.uniforms.uDiskOuter.value = THREE.MathUtils.clamp(
+    (halfWidth * 0.97) / Math.max(pass.coreRadius, 0.001),
+    DISK_OUTER_LIMITS[0],
+    DISK_OUTER_LIMITS[1],
+  );
+}
+
 export function fitBlackHoleToLogo(pass, logo) {
   const logoBounds = logo.getBoundingClientRect();
   const layout = calculateBlackHoleLayout({
@@ -723,11 +458,11 @@ export function fitBlackHoleToLogo(pass, logo) {
   });
   Object.assign(pass, layout);
 
-  for (const shader of [pass.material, pass.distortionMaterial]) {
-    shader.uniforms.uTargetRadius.value = layout.targetRadius;
-    shader.uniforms.uCoreRadius.value = layout.coreRadius;
-    shader.uniforms.uStartCoreRadius.value = layout.startCoreRadius;
-  }
+  const { uniforms } = pass.material;
+  uniforms.uTargetRadius.value = layout.targetRadius;
+  uniforms.uCoreRadius.value = layout.coreRadius;
+  uniforms.uStartCoreRadius.value = layout.startCoreRadius;
+  fitDiskToViewport(pass);
   return layout;
 }
 
@@ -735,34 +470,37 @@ export function resizeBlackHolePass(pass, renderer) {
   renderer.getDrawingBufferSize(pass.drawingBufferSize);
   const width = Math.max(1, Math.round(pass.drawingBufferSize.x));
   const height = Math.max(1, Math.round(pass.drawingBufferSize.y));
-  const center = new THREE.Vector2(width / 2, height / 2);
 
-  for (const shader of [pass.material, pass.distortionMaterial]) {
-    shader.uniforms.uResolution.value.set(width, height);
-    shader.uniforms.uCenter.value.copy(center);
-  }
-  if (pass.active) {
-    pass.sceneTarget.setSize(width, height);
-    pass.distortionTarget.setSize(width, height);
-  }
+  pass.material.uniforms.uResolution.value.set(width, height);
+  pass.material.uniforms.uCenter.value.set(width / 2, height / 2);
+  fitDiskToViewport(pass);
+  if (pass.active) pass.sceneTarget.setSize(width, height);
 }
 
 export function updateBlackHolePass(pass, elapsed, progress) {
   const entry = calculateBlackHoleEntry(progress, pass.reducedMotion);
+  const { uniforms } = pass.material;
   pass.progress = progress;
   pass.flowTime = elapsed;
   pass.entry = entry;
-  pass.material.uniforms.uTime.value = elapsed;
-  pass.material.uniforms.uProgress.value = progress;
-  pass.material.uniforms.uCoreReveal.value = entry.core;
-  pass.material.uniforms.uRadiusReveal.value = entry.radius;
-  pass.material.uniforms.uLensReveal.value = entry.lens;
-  pass.material.uniforms.uRimReveal.value = entry.rim;
-  pass.material.uniforms.uDiskReveal.value = entry.disk;
-  pass.material.uniforms.uDimReveal.value = entry.dim;
-  pass.material.uniforms.uGatherReveal.value = entry.gather;
-  pass.distortionMaterial.uniforms.uProgress.value = progress;
-  pass.distortionMaterial.uniforms.uRadiusReveal.value = entry.radius;
+  uniforms.uTime.value = elapsed;
+  uniforms.uProgress.value = progress;
+  uniforms.uCoreReveal.value = entry.core;
+  uniforms.uRadiusReveal.value = entry.radius;
+  uniforms.uLensReveal.value = entry.lens;
+  uniforms.uRimReveal.value = entry.rim;
+  uniforms.uDiskReveal.value = entry.disk;
+  uniforms.uDimReveal.value = entry.dim;
+  uniforms.uGatherReveal.value = entry.gather;
+}
+
+// Current radius of the lensed region in CSS pixels, for overlays drawn above
+// the WebGL canvas. Mirrors lensRadius in the fragment shader.
+export function measureBlackHoleLens(pass) {
+  const minDimension = Math.max(1, Math.min(window.innerWidth, window.innerHeight));
+  const core = THREE.MathUtils.lerp(pass.startCoreRadius, pass.coreRadius, pass.entry.radius);
+  return THREE.MathUtils.lerp(core * 1.1, pass.targetRadius, smootherStep(pass.progress))
+    * LENS_RADIUS_MULTIPLIER * minDimension;
 }
 
 export function renderBlackHolePass(pass, renderer, scene, camera) {
@@ -770,23 +508,12 @@ export function renderBlackHolePass(pass, renderer, scene, camera) {
   renderer.clear();
   renderer.render(scene, camera);
 
-  renderer.setRenderTarget(pass.distortionTarget);
-  renderer.clear();
-  renderer.render(pass.distortionScene, pass.camera);
-
   renderer.setRenderTarget(null);
-  renderer.render(scene, camera);
-  renderer.autoClear = false;
-  renderer.clearDepth();
   renderer.render(pass.scene, pass.camera);
-  renderer.autoClear = true;
 }
 
 export function disposeBlackHolePass(pass) {
   pass.sceneTarget.dispose();
-  pass.distortionTarget.dispose();
   pass.mesh.geometry.dispose();
   pass.material.dispose();
-  pass.distortionMesh.geometry.dispose();
-  pass.distortionMaterial.dispose();
 }
