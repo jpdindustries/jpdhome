@@ -254,7 +254,7 @@ export function createFlightEngine({
     });
   }
 
-  function drawParticles(context) {
+  function drawParticles(context, { pixelGrid = 2 } = {}) {
     context.save();
     for (const particle of particles) {
       if (!particle.active) continue;
@@ -265,9 +265,17 @@ export function createFlightEngine({
       } else if (particle.trail === 'pixel') {
         context.globalCompositeOperation = 'source-over';
         context.shadowBlur = 0;
-        context.fillStyle = `rgba(208,218,245,${life * 0.48})`;
-        const size = Math.max(1, Math.round(particle.size * life));
-        context.fillRect(Math.round(particle.x / 2) * 2, Math.round(particle.y / 2) * 2, size, size);
+        // Exhaust sits on the scene's pixel grid and fades in three steps.
+        context.fillStyle = `rgba(208,218,245,${(Math.ceil(life * 3) / 3) * 0.5})`;
+        const size = pixelGrid > 2
+          ? pixelGrid
+          : Math.max(1, Math.round(particle.size * life));
+        context.fillRect(
+          Math.round(particle.x / pixelGrid) * pixelGrid,
+          Math.round(particle.y / pixelGrid) * pixelGrid,
+          size,
+          size,
+        );
       } else {
         context.globalCompositeOperation = 'lighter';
         context.shadowColor = `rgba(168,202,255,${life * 0.42})`;

@@ -254,7 +254,6 @@ test('the black hole stays centered without shrinking the logo at DPR 2', async 
     expect(diagnostics.blackHoleTargetDiameterCss).toBeGreaterThanOrEqual(460);
     expect(diagnostics.blackHoleLensDiameterCss).toBeGreaterThanOrEqual(720);
     expect(diagnostics.blackHoleSceneTargetSize).toEqual(diagnostics.drawingBufferSize);
-    expect(diagnostics.blackHoleDistortionTargetSize).toEqual(diagnostics.drawingBufferSize);
 
     await expect.poll(async () => {
       const moving = await page.evaluate(
@@ -265,6 +264,42 @@ test('the black hole stays centered without shrinking the logo at DPR 2', async 
   } finally {
     await context.close();
   }
+});
+
+test('the starfield keeps flying and following the pointer behind the black hole', async ({ page }, testInfo) => {
+  test.skip(!isChromiumDesktop(testInfo.project.name));
+  const errors = [];
+  page.on('pageerror', (error) => errors.push(error.message));
+  await page.addInitScript(() => {
+    window.__JPD_TEST_HOOKS__ = { blackHoleGrowthDuration: 0 };
+  });
+  await page.goto('/?v=webgl');
+  await waitForScene(page);
+  const diagnostics = () => page.evaluate(
+    () => window.__JPD_DIAGNOSTICS__.getRendererDiagnostics(),
+  );
+  await page.evaluate(() => window.__JPD_DIAGNOSTICS__.activateBlackHole());
+  await expect.poll(async () => (await diagnostics()).blackHoleProgress).toBe(1);
+
+  // Forward flight eases to a calmer pace but never stops, and the sky starts
+  // to wheel slowly around the hole.
+  const active = await diagnostics();
+  await expect.poll(async () => (await diagnostics()).flightDistance)
+    .toBeGreaterThan(active.flightDistance + 5);
+  await expect.poll(async () => (await diagnostics()).swirlAngle).toBeGreaterThan(0);
+  const flying = await diagnostics();
+  expect(flying.flightIntensity).toBeGreaterThan(0.3);
+
+  // The sky still answers the pointer; the logo stays put inside the shadow.
+  let pointerSample = 0;
+  await expect.poll(async () => {
+    await page.mouse.move(1120 + (pointerSample++ % 2), 120);
+    return (await diagnostics()).interactionBlend;
+  }).toBeGreaterThan(0.3);
+  const logo = await page.locator('#logo-trigger').boundingBox();
+  expect(Math.abs(logo.x + logo.width / 2 - 640)).toBeLessThan(0.5);
+  expect(Math.abs(logo.y + logo.height / 2 - 360)).toBeLessThan(0.5);
+  expect(errors).toEqual([]);
 });
 
 test('reduced motion stays ambient-only', async ({ page }, testInfo) => {

@@ -5,6 +5,7 @@ import {
   createBlackHolePass as createBlackHoleCompositor,
   disposeBlackHolePass,
   fitBlackHoleToLogo,
+  measureBlackHoleLens,
   renderBlackHolePass,
   resizeBlackHolePass,
   updateBlackHolePass,
@@ -19,6 +20,29 @@ const STAR_LAYER_SHAPES = Object.freeze([
 const IDLE_FLIGHT_INTENSITY = 0.82;
 const POINTER_FLIGHT_INTENSITY = 0.26;
 const POINTER_ACTIVITY_HOLD_MS = 1100;
+// The sky keeps flying past the black hole, a little calmer, and slowly
+// wheels around it. Each star layer turns at its own rate for depth.
+const BLACK_HOLE_FLIGHT_SCALE = 0.64;
+const BLACK_HOLE_SWIRL_RATE = 0.016;
+const STAR_LAYER_SWIRL = Object.freeze([0.7, 1, 1.35]);
+// Mostly cool whites with a few warm giants; red stays rare so it reads as an accent.
+const STAR_TINTS = Object.freeze([
+  { below: 0.44, color: [0.78, 0.85, 1] },
+  { below: 0.7, color: [1, 0.97, 0.92] },
+  { below: 0.87, color: [1, 0.87, 0.64] },
+  { below: 0.95, color: [1, 0.68, 0.46] },
+  { below: Infinity, color: [1, 0.44, 0.38] },
+]);
+// Each cloud blends from its body color to an accent in its thinner gas.
+// The fifth cloud sits behind the logo, so it stays cool against the red mark.
+const NEBULA_PALETTE = Object.freeze([
+  { body: '196,30,92', accent: '112,44,176' },
+  { body: '24,128,152', accent: '44,72,176' },
+  { body: '96,48,186', accent: '176,40,124' },
+  { body: '190,80,30', accent: '170,32,76' },
+  { body: '58,66,190', accent: '120,46,176' },
+  { body: '26,134,140', accent: '70,56,180' },
+]);
 const NEBULA_ANCHORS = [
   [0.14, 0.24], [0.83, 0.72], [0.18, 0.8],
   [0.85, 0.18], [0.48, 0.4], [0.58, 0.9],
@@ -76,7 +100,9 @@ export async function mount(context) {
   const pointerTarget = new THREE.Vector2();
   const pointerCurrent = new THREE.Vector2();
   const mouseTarget = new THREE.Vector2();
-  const blackHole = createBlackHoleCompositor(context.motion.reducedMotion);
+  const blackHole = createBlackHoleCompositor(context.motion.reducedMotion, {
+    samples: context.quality.antialias ? 4 : 0,
+  });
   const baseWeights = [...context.quality.starCounts];
   let currentStarCount = baseWeights.reduce((sum, count) => sum + count, 0);
   let renderer;
@@ -95,6 +121,9 @@ export async function mount(context) {
   let interactionBlend = 0;
   let flightIntensity = context.motion.automaticFlight ? IDLE_FLIGHT_INTENSITY : 0;
   let flightDistance = 0;
+  let holePresence = 0;
+  let swirlAngle = 0;
+  let logoFollow = 1;
   let elapsed = 0;
   let nextCelestialAt = 2 + Math.random() * 2;
   let framesForQuality = 0;
@@ -112,9 +141,9 @@ export async function mount(context) {
     renderer.debug.checkShaderErrors = true;
     renderer.setPixelRatio(context.quality.pixelRatio);
     renderer.setSize(window.innerWidth, window.innerHeight, false);
-    renderer.outputColorSpace = THREE.SRGBColorSpace;
-    renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.18;
+    // Star and cloud colors are authored in display space and written as-is,
+    // both to the canvas and to the black hole's scene texture.
+    renderer.outputColorSpace = THREE.LinearSRGBColorSpace;
     renderer.setClearColor(0x03020a, 0);
 
     createStars(currentStarCount);
@@ -127,7 +156,6 @@ export async function mount(context) {
     }
 
     renderer.compile(scene, camera);
-    renderer.compile(blackHole.distortionScene, blackHole.camera);
     renderer.compile(blackHole.scene, blackHole.camera);
     await renderFirstFrame();
   } catch (error) {
@@ -153,7 +181,7 @@ export async function mount(context) {
     const colors = new Float32Array(count * 3);
     const sizes = new Float32Array(count);
     const randoms = new Float32Array(count);
-    const color = new THREE.Color();
+    const brightnesses = new Float32Array(count);
 
     for (let star = 0; star < count; star += 1) {
       const offset = star * 3;
@@ -161,21 +189,21 @@ export async function mount(context) {
       positions[offset + 1] = THREE.MathUtils.randFloatSpread(layerShape.spread);
       positions[offset + 2] = THREE.MathUtils.randFloat(layerShape.farZ, layerShape.nearZ);
       const colorChoice = Math.random();
-      if (colorChoice < 0.62) color.setRGB(0.72, 0.8, 0.96);
-      else if (colorChoice < 0.86) color.setRGB(0.96, 0.82, 0.55);
-      else color.setRGB(0.9, 0.38, 0.28);
-      const depthTint = 1 - index * 0.045;
-      colors[offset] = color.r * depthTint;
-      colors[offset + 1] = color.g * depthTint;
-      colors[offset + 2] = color.b * depthTint;
+      const tint = STAR_TINTS.find((entry) => colorChoice < entry.below).color;
+      colors[offset] = tint[0];
+      colors[offset + 1] = tint[1];
+      colors[offset + 2] = tint[2];
       sizes[star] = THREE.MathUtils.randFloat(layerShape.size * 0.45, layerShape.size * 1.25);
       randoms[star] = Math.random();
+      // Like a real sky: a few bright stars over a great many faint ones.
+      brightnesses[star] = 0.34 + 0.66 * Math.random() ** 2.4;
     }
 
     geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
     geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
     geometry.setAttribute('size', new THREE.BufferAttribute(sizes, 1));
     geometry.setAttribute('random', new THREE.BufferAttribute(randoms, 1));
+    geometry.setAttribute('brightness', new THREE.BufferAttribute(brightnesses, 1));
 
     const material = new THREE.ShaderMaterial({
       uniforms: {
@@ -186,23 +214,28 @@ export async function mount(context) {
         uFarZ: { value: layerShape.farZ },
         uDepthSpan: { value: layerShape.nearZ - layerShape.farZ },
         uLayerSpeed: { value: layerShape.speed },
+        uPixelRatio: { value: renderer.getPixelRatio() },
       },
       vertexShader: `
         attribute float size;
         attribute vec3 color;
         attribute float random;
+        attribute float brightness;
         uniform float uFlightDistance;
         uniform float uFlightIntensity;
         uniform float uFarZ;
         uniform float uDepthSpan;
         uniform float uLayerSpeed;
+        uniform float uPixelRatio;
         varying vec3 vColor;
         varying float vRandom;
         varying float vFlight;
         varying float vAngle;
         varying float vPointSize;
         varying float vNearness;
-        varying float vDepthFade;
+        varying float vLight;
+        varying float vGlow;
+        varying float vGlowRadius;
 
         void main() {
           float moved = position.z - uFarZ + uFlightDistance * uLayerSpeed;
@@ -210,10 +243,17 @@ export async function mount(context) {
           vec4 mvPosition = modelViewMatrix * vec4(position.xy, wrappedZ, 1.0);
           float perspective = 720.0 / max(180.0, -mvPosition.z);
           float nearness = smoothstep(0.18, 1.0, perspective);
+          float rawSize = size * perspective;
+          // Only close, bright stars earn a halo and a larger footprint.
+          float glow = smoothstep(0.68, 1.0, brightness) * nearness;
+          float glowRadius = (1.1 + 2.6 * glow) * uPixelRatio;
           float pointSize = clamp(
-            size * perspective * mix(1.0, 2.25, uFlightIntensity * nearness),
+            max(
+              rawSize * mix(1.0, 2.25, uFlightIntensity * nearness),
+              glow * glowRadius * 5.0
+            ),
             0.65,
-            24.0
+            26.0
           );
           gl_PointSize = pointSize;
           gl_Position = projectionMatrix * mvPosition;
@@ -223,9 +263,13 @@ export async function mount(context) {
           vAngle = atan(mvPosition.y, mvPosition.x);
           vPointSize = pointSize;
           vNearness = nearness;
+          vGlow = glow;
+          vGlowRadius = glowRadius;
           float depthProgress = (wrappedZ - uFarZ) / uDepthSpan;
-          vDepthFade = smoothstep(0.0, 0.035, depthProgress)
+          float depthFade = smoothstep(0.0, 0.035, depthProgress)
             * (1.0 - smoothstep(0.97, 1.0, depthProgress));
+          // A star too distant to fill a pixel dims instead of shrinking.
+          vLight = brightness * clamp(rawSize / 0.6, 0.42, 1.0) * depthFade;
         }
       `,
       fragmentShader: `
@@ -237,7 +281,9 @@ export async function mount(context) {
         varying float vAngle;
         varying float vPointSize;
         varying float vNearness;
-        varying float vDepthFade;
+        varying float vLight;
+        varying float vGlow;
+        varying float vGlowRadius;
 
         mat2 rotate2d(float angle) {
           float sine = sin(angle);
@@ -254,10 +300,23 @@ export async function mount(context) {
           // Keep the luminous head compact while the point footprint grows to hold its trail.
           float headOffset = 0.1 * motion;
           vec2 head = radial - vec2(headOffset, 0.0);
-          float headDistance = abs(head.x) * 0.9 + abs(head.y) * 1.1;
-          float headRadius = clamp(pixel * mix(0.78, 1.04, vRandom), 0.032, 0.4);
-          float headEdge = max(pixel * 0.4, 0.012);
+          float headDistance = length(head);
+          float headRadius = clamp(
+            pixel * mix(0.62, 0.9, vRandom) * (1.0 + vGlow * 0.7),
+            0.03,
+            0.4
+          );
+          float headEdge = max(pixel * 0.6, 0.012);
           float core = 1.0 - smoothstep(headRadius, headRadius + headEdge, headDistance);
+
+          // Bright stars bloom softly and throw a faint four-point flare.
+          float sigma = max(vGlowRadius * pixel, 0.001);
+          float halo = exp(-headDistance * headDistance / (2.0 * sigma * sigma));
+          vec2 flare = abs(rotate2d(vAngle) * head);
+          float flareReach = sigma * 2.4;
+          float spikes = exp(-flare.x / flareReach) * exp(-flare.y / (pixel * 0.55))
+            + exp(-flare.y / flareReach) * exp(-flare.x / (pixel * 0.55));
+          float bloom = vGlow * (halo * 0.42 + spikes * 0.3 * vGlow);
 
           // Forward motion is radial, so the thin negative-x wake always points inward.
           float trailWidth = max(pixel * 0.48, 0.012);
@@ -274,12 +333,14 @@ export async function mount(context) {
             radial.x
           );
           float streak = trailLine * trailFade * trailCutoff * motion;
-          float twinkle = 0.78
+          float twinkle = 0.8
             + 0.15 * sin(uTime * (1.3 + vRandom * 2.2) + vRandom * 19.7)
-            + 0.06 * sin(uTime * (3.4 + vRandom) + vRandom * 7.1);
-          float alpha = max(core * twinkle, streak * 0.55) * vDepthFade;
-          if (alpha < 0.005) discard;
-          gl_FragColor = vec4(vColor, clamp(alpha, 0.0, 1.0));
+            + 0.05 * sin(uTime * (3.4 + vRandom) + vRandom * 7.1);
+          float alpha = max(max(core, bloom) * twinkle, streak * 0.5) * vLight;
+          if (alpha < 0.004) discard;
+          // The hottest part of a bright star burns toward white.
+          vec3 tint = mix(vColor, vec3(1.0), core * vGlow * 0.55);
+          gl_FragColor = vec4(tint, clamp(alpha, 0.0, 1.0));
         }
       `,
       blending: THREE.AdditiveBlending,
@@ -290,6 +351,7 @@ export async function mount(context) {
     const points = new THREE.Points(geometry, material);
     points.userData.parallax = layerShape.parallax;
     points.userData.baseRotation = (index - 1) * 0.015;
+    points.userData.swirl = STAR_LAYER_SWIRL[index];
     return points;
   }
 
@@ -313,9 +375,10 @@ export async function mount(context) {
   }
 
   function createNebula() {
-    const colors = ['184,28,88', '22,122,148', '88,44,178', '184,76,28'];
+    const size = context.quality.name === 'compact' ? 144 : 192;
     for (let index = 0; index < context.quality.nebulaCount; index += 1) {
-      const texture = createNebulaTexture(colors[index % colors.length], index);
+      const { body, accent } = NEBULA_PALETTE[index % NEBULA_PALETTE.length];
+      const texture = createNebulaTexture(body, index, { size, accent });
       const material = new THREE.SpriteMaterial({
         map: texture,
         color: 0xffffff,
@@ -406,7 +469,7 @@ export async function mount(context) {
   function updateCelestialEvents(delta) {
     if (!celestialContext) return;
     celestialContext.clearRect(0, 0, window.innerWidth, window.innerHeight);
-    if (!context.motion.celestialEvents || blackHole.active) return;
+    if (!context.motion.celestialEvents) return;
     if (elapsed >= nextCelestialAt) {
       spawnCelestialEvent();
       nextCelestialAt = elapsed + 4 + Math.random() * 7;
@@ -436,7 +499,27 @@ export async function mount(context) {
       celestialContext.lineTo(endX, endY);
       celestialContext.stroke();
     }
+    if (blackHole.active && celestialEvents.length) hideCelestialEventsBehindLens();
     celestialContext.restore();
+  }
+
+  // Shooting stars are drawn above the WebGL sky, so the lens cannot bend
+  // them. Fade them out where they would cross the lensed region.
+  function hideCelestialEventsBehindLens() {
+    const lensRadius = measureBlackHoleLens(blackHole);
+    const centerX = window.innerWidth / 2;
+    const centerY = window.innerHeight / 2;
+    const mask = celestialContext.createRadialGradient(
+      centerX, centerY, 0, centerX, centerY, lensRadius,
+    );
+    mask.addColorStop(0, 'rgba(0,0,0,1)');
+    mask.addColorStop(0.6, 'rgba(0,0,0,1)');
+    mask.addColorStop(1, 'rgba(0,0,0,0)');
+    celestialContext.globalCompositeOperation = 'destination-out';
+    celestialContext.fillStyle = mask;
+    celestialContext.fillRect(
+      centerX - lensRadius, centerY - lensRadius, lensRadius * 2, lensRadius * 2,
+    );
   }
 
   function resizeBlackHole() {
@@ -450,8 +533,6 @@ export async function mount(context) {
       blackHole.active = true;
       blackHole.progress = context.motion.reducedMotion ? 1 : 0;
       document.documentElement.dataset.blackHole = 'active';
-      pointerTarget.set(0, 0);
-      pointerActiveUntil = 0;
       updateBlackHolePass(blackHole, elapsed, blackHole.progress);
       resizeBlackHole();
     } catch (error) {
@@ -483,19 +564,19 @@ export async function mount(context) {
 
   function updateScene(delta, now) {
     elapsed += delta;
+    updateBlackHole(delta);
+    // Tilt or the mouse steers the sky, behind the black hole as well.
     const tilt = context.deviceTilt.getInput();
     pointerTarget.set(
-      blackHole.active ? 0 : tilt.active ? tilt.x : mouseTarget.x,
-      blackHole.active ? 0 : tilt.active ? tilt.y : mouseTarget.y,
+      tilt.active ? tilt.x : mouseTarget.x,
+      tilt.active ? tilt.y : mouseTarget.y,
     );
-    pointerActiveUntil = blackHole.active ? 0 : tilt.active
-      ? now + POINTER_ACTIVITY_HOLD_MS : mouseActiveUntil;
+    pointerActiveUntil = tilt.active ? now + POINTER_ACTIVITY_HOLD_MS : mouseActiveUntil;
     pointerCurrent.x = damp(pointerCurrent.x, pointerTarget.x, 5.5, delta);
     pointerCurrent.y = damp(pointerCurrent.y, pointerTarget.y, 5.5, delta);
+    holePresence = damp(holePresence, blackHole.active ? 1 : 0, 1.2, delta);
 
-    const interactionTarget = context.motion.pointerParallax
-      && !blackHole.active
-      && now < pointerActiveUntil
+    const interactionTarget = context.motion.pointerParallax && now < pointerActiveUntil
       ? 1
       : 0;
     interactionBlend = damp(
@@ -504,13 +585,17 @@ export async function mount(context) {
       interactionTarget > interactionBlend ? 3.2 : 0.9,
       delta,
     );
-    const targetFlight = context.motion.automaticFlight && !blackHole.active
+    const targetFlight = context.motion.automaticFlight
       ? THREE.MathUtils.lerp(IDLE_FLIGHT_INTENSITY, POINTER_FLIGHT_INTENSITY, interactionBlend)
+        * THREE.MathUtils.lerp(1, BLACK_HOLE_FLIGHT_SCALE, holePresence)
       : 0;
     flightIntensity = damp(flightIntensity, targetFlight, 1.8, delta);
     flightDistance += delta * context.quality.flightSpeed * flightIntensity;
+    if (context.motion.automaticFlight) {
+      swirlAngle += delta * BLACK_HOLE_SWIRL_RATE * holePresence;
+    }
 
-    const idleBlend = context.motion.automaticFlight && !blackHole.active ? 1 - interactionBlend : 0;
+    const idleBlend = context.motion.automaticFlight ? 1 - interactionBlend : 0;
     const idleX = Math.sin(elapsed * 0.17) * 18 * idleBlend;
     const idleY = Math.sin(elapsed * 0.13) * 12 * idleBlend;
     const pointerX = pointerCurrent.x * interactionBlend + idleX;
@@ -524,9 +609,10 @@ export async function mount(context) {
       layer.material.uniforms.uTime.value = elapsed;
       layer.material.uniforms.uFlightDistance.value = flightDistance;
       layer.material.uniforms.uFlightIntensity.value = flightIntensity;
+      layer.material.uniforms.uPixelRatio.value = renderer.getPixelRatio();
       layer.position.x = -pointerX * layer.userData.parallax;
       layer.position.y = pointerY * layer.userData.parallax;
-      layer.rotation.z = layer.userData.baseRotation;
+      layer.rotation.z = layer.userData.baseRotation + swirlAngle * layer.userData.swirl;
     });
     nebulaSprites.forEach((sprite) => {
       const phase = sprite.userData.phase;
@@ -543,19 +629,23 @@ export async function mount(context) {
       );
       sprite.material.opacity = sprite.userData.opacity * (0.88 + breath * 0.12);
     });
+    // The black hole forms around the logo, so the logo settles at the
+    // center while the sky behind it keeps its parallax.
+    logoFollow = damp(logoFollow, blackHole.active ? 0 : 1, 5, delta);
     if (context.coarsePointer) {
       context.logo.style.transform = 'translate(-50%, -50%)';
     } else {
-      const logoX = -pointerX * (context.quality.name === 'compact' ? 0.026 : 0.048);
-      const logoY = -pointerY * (context.quality.name === 'compact' ? 0.026 : 0.048);
+      const logoRatio = (context.quality.name === 'compact' ? 0.026 : 0.048)
+        * logoFollow
+        * (blackHole.active ? 1 - blackHole.entry.core : 1);
+      const logoX = -pointerX * logoRatio;
+      const logoY = -pointerY * logoRatio;
       context.logo.style.transform = `translate(calc(-50% + ${logoX.toFixed(2)}px), calc(-50% + ${logoY.toFixed(2)}px))`;
     }
     updateCelestialEvents(delta);
-    updateBlackHole(delta);
   }
 
   function render() {
-    renderer.autoClear = true;
     if (blackHole.active) {
       renderBlackHolePass(blackHole, renderer, scene, camera);
     } else {
@@ -644,8 +734,7 @@ export async function mount(context) {
 
   function onPointerMove(event) {
     if (
-      blackHole.active
-      || !context.motion.pointerParallax
+      !context.motion.pointerParallax
       || (event.pointerType !== 'mouse' && event.pointerType !== 'pen')
     ) return;
     mouseTarget.set(event.clientX - window.innerWidth / 2, event.clientY - window.innerHeight / 2);
@@ -796,6 +885,7 @@ export async function mount(context) {
         recovering,
         flightIntensity,
         flightDistance,
+        swirlAngle,
         interactionBlend,
         parallaxTarget: { x: pointerTarget.x, y: pointerTarget.y },
         blackHoleActive: blackHole.active,
@@ -819,10 +909,6 @@ export async function mount(context) {
         blackHoleSceneTargetSize: {
           width: blackHole.sceneTarget.width,
           height: blackHole.sceneTarget.height,
-        },
-        blackHoleDistortionTargetSize: {
-          width: blackHole.distortionTarget.width,
-          height: blackHole.distortionTarget.height,
         },
         drawingBufferSize: { width: drawingBufferSize.x, height: drawingBufferSize.y },
         // Centers and sizes as fractions of the viewport, for layout checks.

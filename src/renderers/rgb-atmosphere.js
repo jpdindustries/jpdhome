@@ -1,6 +1,8 @@
 const TAU = Math.PI * 2;
 const ORBIT_SIZE = 512;
 const ORBIT_RADIUS = 224;
+// The grid floor meets the sky this far down the screen.
+const HORIZON = 0.64;
 
 function createOrbitTexture(orbit) {
   const canvas = document.createElement('canvas');
@@ -51,7 +53,16 @@ export function createRgbAtmosphere(reducedMotion) {
     const centerY = height / 2 - pointer.y * 0.025;
     const radius = Math.max(logoWidth * 0.84, Math.min(width, height) * 0.32);
     const hue = time * 12;
+    const horizon = height * HORIZON;
+    const floorHeight = height - horizon;
     context.save();
+
+    // Ground the grid: the floor is darker than the sky it reflects.
+    const ground = context.createLinearGradient(0, horizon, 0, height);
+    ground.addColorStop(0, 'rgba(3,2,13,0.5)');
+    ground.addColorStop(1, 'rgba(3,2,13,0.18)');
+    context.fillStyle = ground;
+    context.fillRect(0, horizon, width, floorHeight);
     context.globalCompositeOperation = 'lighter';
 
     // Long, translucent curtains move as a continuous surface across the sky.
@@ -76,12 +87,19 @@ export function createRgbAtmosphere(reducedMotion) {
       context.fill();
     }
 
-    const horizon = height * 0.64;
-    const floorHeight = height - horizon;
     const vanishingX = centerX + Math.sin(time * 0.22) * width * 0.018;
+    // Light pools along the horizon and spills a little way onto the floor.
+    const hazeTop = horizon - height * 0.15;
+    const hazeBottom = horizon + floorHeight * 0.34;
+    const haze = context.createLinearGradient(0, hazeTop, 0, hazeBottom);
+    haze.addColorStop(0, `hsla(${hue + 300},100%,60%,0)`);
+    haze.addColorStop((horizon - hazeTop) / (hazeBottom - hazeTop), `hsla(${hue + 250},100%,62%,0.16)`);
+    haze.addColorStop(1, `hsla(${hue + 190},100%,60%,0)`);
+    context.fillStyle = haze;
+    context.fillRect(0, hazeTop, width, hazeBottom - hazeTop);
     const horizonGlow = context.createLinearGradient(0, horizon, width, horizon);
     horizonGlow.addColorStop(0, 'rgba(255,44,236,0)');
-    horizonGlow.addColorStop(0.5, 'rgba(0,235,255,0.38)');
+    horizonGlow.addColorStop(0.5, 'rgba(0,235,255,0.5)');
     horizonGlow.addColorStop(1, 'rgba(255,44,236,0)');
     context.strokeStyle = horizonGlow;
     context.lineWidth = 1.5;
@@ -95,7 +113,7 @@ export function createRgbAtmosphere(reducedMotion) {
       const depth = progress ** 2.05;
       const y = horizon + floorHeight * depth;
       const edgeFade = Math.min(1, (1 - progress) * 12);
-      context.strokeStyle = `hsla(${hue + progress * 160 + 180},100%,65%,${(0.04 + depth * 0.22 + energy * 0.1) * edgeFade})`;
+      context.strokeStyle = `hsla(${hue + progress * 160 + 180},100%,65%,${(0.05 + depth * 0.3 + energy * 0.1) * edgeFade})`;
       context.lineWidth = 0.6 + depth * 1.15;
       context.beginPath();
       context.moveTo(0, y);
@@ -103,11 +121,16 @@ export function createRgbAtmosphere(reducedMotion) {
       context.stroke();
     }
     for (let column = -10; column <= 10; column += 1) {
-      context.strokeStyle = `hsla(${hue + column * 14 + 240},100%,65%,0.15)`;
+      // Lanes fade into the horizon instead of meeting in a bright knot.
+      const endX = vanishingX + column * width * 0.13;
+      const lane = context.createLinearGradient(vanishingX, horizon, endX, height);
+      lane.addColorStop(0, `hsla(${hue + column * 14 + 240},100%,65%,0.02)`);
+      lane.addColorStop(1, `hsla(${hue + column * 14 + 240},100%,65%,0.3)`);
+      context.strokeStyle = lane;
       context.lineWidth = Math.abs(column) % 5 === 0 ? 1.2 : 0.7;
       context.beginPath();
       context.moveTo(vanishingX, horizon);
-      context.lineTo(vanishingX + column * width * 0.13, height);
+      context.lineTo(endX, height);
       context.stroke();
     }
 
@@ -146,6 +169,7 @@ export function createRgbAtmosphere(reducedMotion) {
     draw,
     pulse,
     get travel() { return travel; },
+    horizon: (height) => height * HORIZON,
     getDiagnostics: () => ({ time, travel, pulseCount: pulses.length }),
   };
 }
