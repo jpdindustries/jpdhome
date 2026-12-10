@@ -177,12 +177,54 @@ function createCompositeMaterial(sceneTexture, reducedMotion) {
         return mix(mix(a, b, local), mix(c, d, local), laneLocal);
       }
 
-      // What one pixel spans on the disk: x in radius, y in turns of orbit.
-      // The direction vector, unlike the angle, has no seam to trip over.
-      vec2 diskFootprint(vec2 hit) {
+      // Near half of the disk, seen directly along a straight ray. "q" is the
+      // screen point in shadow radii, in the disk's rolled frame.
+      vec2 nearDiskHit(vec2 q) {
+        return vec2(q.x, q.y / DISK_SIN);
+      }
+
+      // Far half. Behind the hole the ray bends toward it, lifting the far
+      // side into an arc over the shadow and a mirrored arc below it. A ray
+      // that has travelled "depth" past the hole is pulled in by
+      // kappa * depth^2 / (depth + onset): no bending right at the hole, so
+      // the far half joins the near half without a crease. Meeting the tilted
+      // disk is then a quadratic in depth; the root that carries on from the
+      // near half holds until the bending flips the image over. Where depth
+      // comes out negative there is no far image.
+      vec2 farDiskHit(vec2 q, out float depth) {
+        float impact = max(length(q), 0.2);
+        float kappa = DISK_BEND / (impact * impact * impact * impact);
+        float slope = DISK_TAN + kappa * q.y;
+        float reach = DISK_TAN * DISK_BEND_ONSET - q.y;
+        float root = sqrt(max(
+          reach * reach + 4.0 * slope * q.y * DISK_BEND_ONSET,
+          0.0
+        ));
+        float divisor = slope < 0.0 ? reach - root : reach + root;
+        depth = 2.0 * q.y * DISK_BEND_ONSET
+          / (abs(divisor) > 0.00001 ? divisor : 0.00001);
+        float travelled = max(depth, 0.0);
+        float pull = kappa * travelled * travelled / (travelled + DISK_BEND_ONSET);
+        return vec2(q.x * (1.0 - pull), depth / DISK_COS);
+      }
+
+      // What one pixel spans on the disk, x in radius and y in turns of orbit,
+      // measured from the hits one pixel across and one pixel up. This is
+      // worked out by hand rather than with fwidth(): GPU derivatives are
+      // shared by 2x2 pixel blocks and go wrong beside a branch, which drew a
+      // dashed line along the seam between the two halves of the disk.
+      vec2 diskFootprint(vec2 hit, vec2 hitAcross, vec2 hitUp) {
         float rho = length(hit);
+        float rhoAcross = length(hitAcross);
+        float rhoUp = length(hitUp);
         vec2 direction = hit / max(rho, 0.001);
-        return vec2(fwidth(rho), length(fwidth(direction)) / TAU);
+        return vec2(
+          abs(rhoAcross - rho) + abs(rhoUp - rho),
+          (
+            length(hitAcross / max(rhoAcross, 0.001) - direction)
+            + length(hitUp / max(rhoUp, 0.001) - direction)
+          ) / TAU
+        );
       }
 
       // Long azimuthal streaks: few cells around the orbit, many across it.
@@ -203,7 +245,7 @@ function createCompositeMaterial(sceneTexture, reducedMotion) {
       // Light leaving one point of the disk plane. hit.x runs along the
       // blade, hit.y away from the viewer; both are in shadow radii.
       vec3 diskLight(vec2 hit, vec2 footprint, float outer, float flowTime) {
-        float rho = length(hit);
+        float rho = max(length(hit), 0.001);
         float width = max(outer - DISK_INNER, 0.001);
         float span = (rho - DISK_INNER) / width;
         // A pixel that spans much of the disk's width sees soft edges and
@@ -327,9 +369,17 @@ function createCompositeMaterial(sceneTexture, reducedMotion) {
         sky *= pow(max(stretch, 1.0), -0.75);
         // Inside the Einstein radius the sky is mirrored and squeezed; those
         // secondary images are faint in nature and would only sparkle here.
+        // Early in the reveal the Einstein radius is still inside the shadow;
+        // the upper edge is held above the lower one because smoothstep is
+        // undefined otherwise, and in practice dimmed the whole lens until
+        // the two crossed, then snapped back.
         sky *= mix(
           1.0,
-          0.12 + 0.88 * smoothstep(core, einstein * 1.04, radius),
+          0.12 + 0.88 * smoothstep(
+            core,
+            max(einstein * 1.04, core * 1.001),
+            radius
+          ),
           uLensReveal
         );
 
@@ -352,31 +402,24 @@ function createCompositeMaterial(sceneTexture, reducedMotion) {
           uDiskOuter,
           0.25 + 0.75 * uGatherReveal
         );
-        // Near half of the disk, seen directly along a straight ray.
-        vec2 nearHit = vec2(q.x, q.y / DISK_SIN);
-        // Far half. Behind the hole the ray bends toward it, lifting the far
-        // side into an arc over the shadow and a mirrored arc below it. A ray
-        // that has travelled "depth" past the hole is pulled in by
-        // kappa * depth^2 / (depth + onset): no bending right at the hole, so
-        // the far half joins the near half without a crease. Meeting the
-        // tilted disk is then a quadratic in depth; the root that carries on
-        // from the near half holds until the bending flips the image over.
-        float kappa = DISK_BEND / (impact * impact * impact * impact);
-        float slope = DISK_TAN + kappa * q.y;
-        float reach = DISK_TAN * DISK_BEND_ONSET - q.y;
-        float root = sqrt(max(
-          reach * reach + 4.0 * slope * q.y * DISK_BEND_ONSET,
-          0.0
-        ));
-        float divisor = slope < 0.0 ? reach - root : reach + root;
-        float depth = 2.0 * q.y * DISK_BEND_ONSET
-          / (abs(divisor) > 0.00001 ? divisor : 0.00001);
-        float travelled = max(depth, 0.0);
-        float pull = kappa * travelled * travelled / (travelled + DISK_BEND_ONSET);
-        vec2 farHit = vec2(q.x * (1.0 - pull), depth / DISK_COS);
-        // Screen-space derivatives must be taken outside the branches below.
-        vec2 nearFootprint = diskFootprint(nearHit);
-        vec2 farFootprint = diskFootprint(farHit);
+        // Each half of the disk is traced through this pixel and through its
+        // neighbors one pixel across and one pixel up.
+        vec2 across = vec2(pixel / core, 0.0);
+        vec2 up = vec2(0.0, pixel / core);
+        float depth;
+        float neighborDepth;
+        vec2 nearHit = nearDiskHit(q);
+        vec2 nearFootprint = diskFootprint(
+          nearHit,
+          nearDiskHit(q + across),
+          nearDiskHit(q + up)
+        );
+        vec2 farHit = farDiskHit(q, depth);
+        vec2 farFootprint = diskFootprint(
+          farHit,
+          farDiskHit(q + across, neighborDepth),
+          farDiskHit(q + up, neighborDepth)
+        );
         vec3 disk = vec3(0.0);
         if (uDiskReveal > 0.0 && impact < outer + 0.2) {
           // The near half would cross the shadow; fade it there so the logo
@@ -394,7 +437,7 @@ function createCompositeMaterial(sceneTexture, reducedMotion) {
         disk *= uDiskReveal;
 
         // Photon ring: a razor-thin line on the shadow's edge plus its bloom.
-        float around = atan(q.y, q.x) / TAU;
+        float around = atan(q.y, dot(q, q) > 0.0 ? q.x : 1.0) / TAU;
         float approach = -q.x / impact;
         float ringBeam = 0.78 + 0.3 * approach;
         float shimmer = 0.86 + 0.28 * motionScale * (
@@ -415,7 +458,7 @@ function createCompositeMaterial(sceneTexture, reducedMotion) {
         ring *= ringBeam * shimmer * uRimReveal;
 
         // Soft glow that stands in for bloom around the blade and the hole.
-        float bladeGlow = exp(-pow(q.y / 0.2, 2.0))
+        float bladeGlow = exp(-(q.y * q.y) / 0.04)
           * smoothstep(0.9, 1.25, abs(q.x))
           * (1.0 - smoothstep(outer * 0.42, outer * 1.02, abs(q.x)));
         vec3 haze = vec3(1.0, 0.5, 0.18) * bladeGlow * 0.16
